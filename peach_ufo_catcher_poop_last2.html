@@ -1,0 +1,797 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<title>ふるさと納税 UFOキャッチャー</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin:0; width:100%; height:100%; overflow:hidden;
+    font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif;
+    background: linear-gradient(#ffd3e7, #fff1f7 45%, #ffd7e8);
+    color:#6b2941;
+    touch-action:none; user-select:none;
+  }
+  #game { display:block; width:100vw; height:100vh; }
+  #ui { position:fixed; inset:0; pointer-events:none; }
+  .panel {
+    position:absolute; left:14px; top:14px;
+    background:rgba(255,255,255,.82); border:3px solid #ff77aa;
+    border-radius:18px; padding:10px 14px; min-width:180px;
+    box-shadow:0 8px 20px rgba(207,44,104,.18);
+    font-weight:900;
+  }
+  .big { font-size:30px; color:#ff3f8f; }
+  .controls {
+    pointer-events:auto; position:absolute; left:50%; bottom:18px; transform:translateX(-50%);
+    display:flex; gap:14px; align-items:center; justify-content:center; flex-wrap:wrap;
+    background:rgba(255,255,255,.78); border:3px solid #ff8ab8; border-radius:24px;
+    padding:12px 14px; box-shadow:0 8px 30px rgba(207,44,104,.22);
+  }
+  button {
+    border:0; border-radius:18px; padding:14px 18px; font-size:22px; font-weight:900;
+    color:white; background:linear-gradient(#ff79ad,#ff3d8d); box-shadow:0 7px 0 #d52b70;
+    min-width:72px; cursor:pointer;
+  }
+  button:active { transform:translateY(5px); box-shadow:0 2px 0 #d52b70; }
+  #grab { min-width:150px; font-size:24px; }
+  #message {
+    position:absolute; left:50%; top:50%; transform:translate(-50%,-50%) scale(.9);
+    width:min(92vw,760px); text-align:center; padding:26px 18px;
+    border-radius:28px; border:5px solid #ff5d9e; background:rgba(255,255,255,.94);
+    color:#ff2e83; font-size:clamp(34px,8vw,78px); font-weight:1000;
+    text-shadow:0 4px 0 #ffd0e2; opacity:0; transition:.25s; pointer-events:none;
+    box-shadow:0 18px 55px rgba(207,44,104,.28);
+  }
+  #message.show { opacity:1; transform:translate(-50%,-50%) scale(1); }
+  #hint {
+    position:absolute; right:14px; top:14px; max-width:380px; text-align:right;
+    color:#a33a62; font-weight:800; text-shadow:0 2px 0 white;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="ui">
+  <div class="panel">
+    <div>残り回数</div>
+    <div><span id="tries" class="big">5</span>回</div>
+    <div style="margin-top:8px">獲得桃</div>
+    <div><span id="caught" class="big">0</span>匹</div>
+    <div style="margin-top:8px">恐怖度</div>
+    <div id="fear" class="big" style="font-size:22px; letter-spacing:2px;">□□□□□</div>
+    <div style="margin-top:8px">状態</div>
+    <div id="state">狙って！</div>
+  </div>
+  <div id="hint">メルカリUFOで桃を威圧！<br>恐怖MAXで桃がパニック衝突します</div>
+  <div class="controls">
+    <button id="left">←</button>
+    <button id="right">→</button>
+    <button id="grab">つかむ！</button>
+    <button id="poop" style="display:none;background:linear-gradient(#8b5a2b,#5a3218);box-shadow:0 7px 0 #3b2110;">野糞</button>
+    <button id="restart">再開</button>
+  </div>
+  <div id="message">🎉 ふるさと納税成功！</div>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const triesEl = document.getElementById('tries');
+  const caughtEl = document.getElementById('caught');
+  const stateEl = document.getElementById('state');
+  const fearEl = document.getElementById('fear');
+  const msg = document.getElementById('message');
+  const poopBtn = document.getElementById('poop');
+
+  let W=0,H=0,DPR=1;
+  let keys = { left:false, right:false };
+  let tries = 5, caughtCount = 0, gameOver = false;
+  let fearLevel = 0;
+  let poopMode = false;
+  let poopUsed = false;
+  let poops = [];
+  let time = 0;
+
+  const crane = { x: 0, y: 100, targetY:100, claw:1, state:'aim', hold:false, heldPeach:null };
+  let peaches = [];
+  const particles=[];
+
+  function makePeach(index, x, y, r, vx, personality){
+    return {
+      index, x, y, r, vx, baseSpeed:Math.abs(vx), personality,
+      phase: Math.random()*Math.PI*2,
+      caught:false, crying:false, removed:false,
+      panic:0, dodgeCooldown:0, sweat:0
+    };
+  }
+
+  function resize(){
+    DPR = Math.min(2, window.devicePixelRatio || 1);
+    W = innerWidth; H = innerHeight;
+    canvas.width = W*DPR; canvas.height = H*DPR;
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    resetPositions();
+  }
+
+  function resetPositions(){
+    crane.x = W/2;
+    crane.y = Math.max(88, H*0.16);
+    crane.targetY = crane.y;
+    crane.heldPeach = null;
+
+    const r = Math.max(30, Math.min(48, W*0.058));
+    const y = H*0.68;
+    const base = Math.max(1.35, W/680);
+
+    peaches = [
+      makePeach(0, W*0.28, y + r*.10, r, base*1.00, 'ビビリ'),
+      makePeach(1, W*0.50, y - r*.05, r*1.05, -base*0.90, 'ふつう'),
+      makePeach(2, W*0.72, y + r*.08, r*.96, base*0.70, 'アホ')
+    ];
+  }
+
+  window.addEventListener('resize', resize);
+
+  function restart(){
+    tries=5; caughtCount=0; gameOver=false; fearLevel=0; poopMode=false; poopUsed=false; poops=[]; msg.classList.remove('show');
+    msg.textContent = '🎉 ふるさと納税成功！';
+    msg.style.color = '#ff2e83';
+    crane.state='aim'; crane.hold=false; crane.claw=1; crane.heldPeach=null;
+    particles.length = 0;
+    resetPositions();
+    updateUI('狙って！');
+  }
+
+  document.getElementById('restart').onclick = restart;
+  document.getElementById('grab').onclick = grab;
+  poopBtn.onclick = dropPoop;
+
+  for (const [id,key] of [['left','left'],['right','right']]) {
+    const b=document.getElementById(id);
+    b.onpointerdown=()=>keys[key]=true;
+    b.onpointerup=b.onpointercancel=b.onpointerleave=()=>keys[key]=false;
+  }
+
+  addEventListener('keydown', e=>{
+    if(e.key==='ArrowLeft')keys.left=true;
+    if(e.key==='ArrowRight')keys.right=true;
+    if(e.code==='Space')grab();
+  });
+  addEventListener('keyup', e=>{
+    if(e.key==='ArrowLeft')keys.left=false;
+    if(e.key==='ArrowRight')keys.right=false;
+  });
+
+  function updateUI(s){
+    triesEl.textContent=tries;
+    caughtEl.textContent=caughtCount;
+    stateEl.textContent=s;
+    const blocks = Math.max(0, Math.min(5, Math.round(fearLevel)));
+    fearEl.textContent = '■'.repeat(blocks) + '□'.repeat(5-blocks);
+    fearEl.style.color = blocks >= 5 ? '#ff1f5b' : blocks >= 3 ? '#ff7a00' : '#ff3f8f';
+    const showPoop = tries <= 2 && !poopUsed && !gameOver && crane.state === 'aim';
+    poopBtn.style.display = showPoop ? 'inline-block' : 'none';
+  }
+
+  function activePeaches(){
+    return peaches.filter(p => !p.removed && !p.caught);
+  }
+
+  function dropPoop(){
+    if (gameOver || poopUsed || tries > 2 || crane.state !== 'aim') return;
+    poopUsed = true;
+    poopMode = true;
+    fearLevel = 5;
+    poops.push({
+      x: crane.x,
+      y: crane.y + 90,
+      vy: 0,
+      landed: false,
+      r: Math.max(24, Math.min(42, W * 0.045))
+    });
+    showTempMessage('💩 野糞発動！', '#6b3a1e', 900);
+    updateUI('恐怖MAX！');
+  }
+
+  function grab(){
+    if (gameOver || tries<=0 || crane.state !== 'aim') return;
+    if (activePeaches().length === 0) return finishGame();
+    tries--;
+    crane.state='down';
+    const nearest = nearestPeachToClaw();
+    crane.targetY = nearest ? nearest.y - nearest.r*0.15 : H*.66;
+    crane.claw=1;
+    msg.classList.remove('show');
+    updateUI('下降中…');
+  }
+
+  function nearestPeachToClaw(){
+    let best=null, bestDist=Infinity;
+    for (const p of activePeaches()) {
+      const d = Math.abs(p.x - crane.x);
+      if (d < bestDist) { bestDist=d; best=p; }
+    }
+    return best;
+  }
+
+  function roundRect(x,y,w,h,r,fill){
+    ctx.beginPath();
+    ctx.roundRect(x,y,w,h,r);
+    fill ? ctx.fill() : ctx.stroke();
+  }
+
+  function drawMachine(){
+    const floorY = H*0.78;
+    ctx.fillStyle = '#fff7fb'; roundRect(18, 26, W-36, H-60, 30, true);
+    ctx.strokeStyle = '#ff8fbc'; ctx.lineWidth = 7; roundRect(18, 26, W-36, H-60, 30, false);
+    ctx.fillStyle = 'rgba(255,120,175,.2)'; ctx.fillRect(35, floorY, W-70, H-floorY-46);
+    ctx.strokeStyle = '#ff9bc2'; ctx.lineWidth=5; ctx.beginPath(); ctx.moveTo(38,floorY); ctx.lineTo(W-38,floorY); ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,.45)';
+    for(let i=0;i<4;i++){ ctx.fillRect(55+i*W*.22, 45, 12, floorY-60); }
+    ctx.fillStyle = '#ff5f9f'; roundRect(W/2-105, 48, 210, 56, 18, true);
+    ctx.fillStyle = 'white'; ctx.font='900 22px system-ui'; ctx.textAlign='center'; ctx.fillText('メルカリ UFO', W/2, 84);
+  }
+
+  function drawCrane(){
+    const x=crane.x, y=crane.y, baseY=Math.max(65,H*.10);
+
+    ctx.strokeStyle='#bfc6d3';
+    ctx.lineWidth=9;
+    ctx.lineCap='round';
+    ctx.beginPath();
+    ctx.moveTo(x, baseY);
+    ctx.lineTo(x, y);
+    ctx.stroke();
+
+    ctx.fillStyle='#ff6fac';
+    roundRect(x-62,y-23,124,46,18,true);
+    ctx.fillStyle='white';
+    ctx.font='900 17px system-ui';
+    ctx.textAlign='center';
+    ctx.fillText('UFO',x,y+6);
+
+    const spread = 24 + crane.claw * 18;
+    const shoulder = 20;
+    const midY = y + 58;
+    const tipY = y + 98;
+
+    ctx.strokeStyle='#9fa9b8';
+    ctx.lineWidth=8;
+    ctx.lineCap='round';
+    ctx.lineJoin='round';
+
+    ctx.beginPath();
+    ctx.moveTo(x - shoulder, y + 18);
+    ctx.lineTo(x - spread, midY);
+    ctx.lineTo(x - spread + 8, tipY);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(x + shoulder, y + 18);
+    ctx.lineTo(x + spread, midY);
+    ctx.lineTo(x + spread - 8, tipY);
+    ctx.stroke();
+
+    ctx.strokeStyle='#ff4f9a';
+    ctx.lineWidth=6;
+
+    ctx.beginPath();
+    ctx.moveTo(x - spread + 8, tipY);
+    ctx.lineTo(x - spread + 24, tipY - 14);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(x + spread - 8, tipY);
+    ctx.lineTo(x + spread - 24, tipY - 14);
+    ctx.stroke();
+  }
+
+  function spawnTears(p){
+    if (!p || !p.crying) return;
+    if (Math.random() < 0.55) {
+      const r = p.r;
+      particles.push({ type:'tear', x:p.x-r*.28+(Math.random()-.5)*5, y:p.y-r*.02, vx:-0.5+Math.random()*0.25, vy:2.5+Math.random()*1.5, life:55 });
+      particles.push({ type:'tear', x:p.x+r*.28+(Math.random()-.5)*5, y:p.y-r*.02, vx:0.25+Math.random()*0.5, vy:2.5+Math.random()*1.5, life:55 });
+    }
+  }
+
+  function spawnSweat(p){
+    if (p.sweat <= 0) return;
+    if (Math.random() < 0.18) {
+      particles.push({ type:'sweat', x:p.x+p.r*.45, y:p.y-p.r*.45, vx:1+Math.random()*1.2, vy:-1.5-Math.random()*1.5, life:28 });
+    }
+  }
+
+  function drawPeach(p){
+    const r=p.r;
+    const panicShake = p.panic > 0 ? Math.sin(time*36+p.index)*Math.min(5, p.panic*5) : 0;
+    const bob = Math.sin(time*8+p.phase)*4;
+    ctx.save();
+    ctx.translate(p.x + panicShake, p.y+bob);
+
+    ctx.strokeStyle='#efb08e';
+    ctx.lineWidth=r*.17;
+    ctx.lineCap='round';
+    const run = Math.sin(time*(10 + p.panic*12)+p.phase)*r*(.22 + p.panic*.18);
+    ctx.beginPath(); ctx.moveTo(-r*.30,r*.68); ctx.lineTo(-r*.54+run,r*1.08); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(r*.30,r*.68); ctx.lineTo(r*.54-run,r*1.08); ctx.stroke();
+
+    ctx.beginPath(); ctx.moveTo(-r*.78,-r*.04); ctx.lineTo(-r*1.12, -r*.36-run*.25); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(r*.78,-r*.04); ctx.lineTo(r*1.12, -r*.36+run*.25); ctx.stroke();
+
+    ctx.fillStyle='rgba(180,65,95,.12)';
+    ctx.beginPath();
+    ctx.ellipse(0, r*.52, r*.62, r*.28, 0, 0, Math.PI*2);
+    ctx.fill();
+
+    const body = ctx.createRadialGradient(-r*.28,-r*.42,r*.08,0,r*.04,r*1.18);
+    body.addColorStop(0,'#ffe2d4');
+    body.addColorStop(.42,'#ffb0bd');
+    body.addColorStop(.74,'#ff8fa6');
+    body.addColorStop(1,'#ef6f8c');
+
+    ctx.fillStyle = body;
+    ctx.beginPath();
+    ctx.moveTo(0, -r*.93);
+    ctx.bezierCurveTo(-r*.23, -r*1.08, -r*.68, -r*.98, -r*.90, -r*.55);
+    ctx.bezierCurveTo(-r*1.18, -r*.02, -r*.88, r*.60, -r*.26, r*.90);
+    ctx.bezierCurveTo(-r*.10, r*.99, r*.10, r*.99, r*.26, r*.90);
+    ctx.bezierCurveTo(r*.88, r*.60, r*1.18, -r*.02, r*.90, -r*.55);
+    ctx.bezierCurveTo(r*.68, -r*.98, r*.23, -r*1.08, 0, -r*.93);
+    ctx.closePath();
+    ctx.fill();
+
+    const hi = ctx.createRadialGradient(-r*.42,-r*.38,r*.02,-r*.42,-r*.38,r*.55);
+    hi.addColorStop(0,'rgba(255,245,230,.60)');
+    hi.addColorStop(1,'rgba(255,245,230,0)');
+    ctx.fillStyle = hi;
+    ctx.beginPath();
+    ctx.ellipse(-r*.38,-r*.22,r*.36,r*.50,-.35,0,Math.PI*2);
+    ctx.fill();
+
+    ctx.strokeStyle='rgba(170,55,85,.42)';
+    ctx.lineWidth=4;
+    ctx.lineCap='round';
+    ctx.beginPath();
+    ctx.moveTo(0,-r*.88);
+    ctx.bezierCurveTo(-r*.10,-r*.52,-r*.12,-r*.12,-r*.04,r*.28);
+    ctx.bezierCurveTo(-r*.01,r*.48,0,r*.66,0,r*.82);
+    ctx.stroke();
+
+    ctx.fillStyle='rgba(150,55,70,.20)';
+    ctx.beginPath();
+    ctx.ellipse(0,-r*.88,r*.18,r*.08,0,0,Math.PI*2);
+    ctx.fill();
+
+    ctx.strokeStyle='#8a5d28';
+    ctx.lineWidth=4;
+    ctx.lineCap='round';
+    ctx.beginPath();
+    ctx.moveTo(-r*.02,-r*.88);
+    ctx.lineTo(r*.12,-r*1.12);
+    ctx.stroke();
+
+    const leafGrad = ctx.createLinearGradient(0,-r*1.12,r*.72,-r*1.34);
+    leafGrad.addColorStop(0,'#78c96a');
+    leafGrad.addColorStop(1,'#3f9f50');
+    ctx.fillStyle=leafGrad;
+    ctx.beginPath();
+    ctx.ellipse(r*.42,-r*1.15,r*.44,r*.18,-.28,0,Math.PI*2);
+    ctx.fill();
+
+    ctx.fillStyle='#33232b';
+    ctx.beginPath();
+    ctx.arc(-r*.28,-r*.10,r*.075,0,Math.PI*2);
+    ctx.arc(r*.28,-r*.10,r*.075,0,Math.PI*2);
+    ctx.fill();
+
+    if (p.crying) {
+      ctx.strokeStyle='#9b1e42';
+      ctx.lineWidth=4;
+      ctx.beginPath();
+      ctx.arc(0, r*.35, r*.18, Math.PI*1.08, Math.PI*1.92);
+      ctx.stroke();
+
+      ctx.fillStyle='rgba(65,180,255,.85)';
+      ctx.beginPath();
+      ctx.ellipse(-r*.28, r*.10, r*.07, r*.20, 0, 0, Math.PI*2);
+      ctx.ellipse(r*.28, r*.10, r*.07, r*.20, 0, 0, Math.PI*2);
+      ctx.fill();
+    } else if (p.panic > 0.25) {
+      ctx.strokeStyle='#9b1e42';
+      ctx.lineWidth=4;
+      ctx.beginPath();
+      ctx.arc(0, r*.28, r*.14, Math.PI*1.1, Math.PI*1.9);
+      ctx.stroke();
+
+      ctx.fillStyle='rgba(255,255,255,.95)';
+      ctx.font = `900 ${r*.34}px system-ui`;
+      ctx.textAlign='center';
+      ctx.fillText(fearLevel >= 4.6 ? '!!' : '!', r*.72, -r*.62);
+      if (fearLevel >= 4.6) {
+        ctx.fillStyle='rgba(255,255,255,.92)';
+        roundRect(-r*.65, -r*1.55, r*1.3, r*.34, r*.16, true);
+        ctx.fillStyle='#ff2e4f';
+        ctx.font=`900 ${r*.22}px system-ui`;
+        ctx.textAlign='center';
+        ctx.fillText('ギャー', 0, -r*1.31);
+      }
+    } else {
+      ctx.fillStyle='#9b1e42';
+      ctx.beginPath();
+      ctx.arc(0,r*.18,r*.16,0,Math.PI);
+      ctx.fill();
+    }
+
+    ctx.fillStyle='rgba(255,92,130,.55)';
+    ctx.beginPath();
+    ctx.arc(-r*.48,r*.13,r*.11,0,Math.PI*2);
+    ctx.arc(r*.48,r*.13,r*.11,0,Math.PI*2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function confetti(){
+    for(let i=0;i<90;i++){
+      setTimeout(()=>particles.push({
+        type:'confetti',
+        x:W/2,y:H*.42,
+        vx:(Math.random()-.5)*10,
+        vy:-Math.random()*9-2,
+        life:80,
+        c:'hsl('+Math.random()*360+',90%,65%)'
+      }), i*7);
+    }
+  }
+
+  function drawParticles(){
+    for(let i=particles.length-1;i>=0;i--){
+      const p=particles[i];
+      p.x+=p.vx; p.y+=p.vy; p.vy+=.22; p.life--;
+
+      if (p.type === 'tear') {
+        ctx.fillStyle='rgba(55,175,255,.85)';
+        ctx.beginPath();
+        ctx.ellipse(p.x, p.y, 4, 8, 0, 0, Math.PI*2);
+        ctx.fill();
+      } else if (p.type === 'sweat') {
+        ctx.fillStyle='rgba(65,190,255,.8)';
+        ctx.beginPath();
+        ctx.ellipse(p.x, p.y, 4, 7, -.4, 0, 0, Math.PI*2);
+        ctx.fill();
+      } else if (p.type === 'crash') {
+        ctx.fillStyle='rgba(255,70,120,.95)';
+        ctx.font='900 24px system-ui';
+        ctx.textAlign='center';
+        ctx.fillText('💥', p.x, p.y);
+      } else if (p.type === 'stink') {
+        ctx.fillStyle='rgba(90,120,55,.45)';
+        ctx.font='900 18px system-ui';
+        ctx.textAlign='center';
+        ctx.fillText('〜', p.x, p.y);
+      } else {
+        ctx.fillStyle=p.c;
+        ctx.fillRect(p.x,p.y,8,8);
+      }
+
+      if(p.life<=0)particles.splice(i,1);
+    }
+  }
+
+  function updateFear(){
+    if (poopMode && !gameOver) { fearLevel = 5; return; }
+    if (gameOver) { fearLevel *= 0.92; return; }
+    let maxFear = 0;
+    for (const p of activePeaches()) {
+      const dx = Math.abs(p.x - crane.x);
+      const danger = p.r * 4.0;
+      const proximity = Math.max(0, 1 - dx / danger);
+      const downBonus = crane.state === 'down' ? 1.2 : 0.0;
+      const yBonus = crane.state === 'down' ? Math.max(0, 1 - Math.abs((crane.y+85) - p.y) / (p.r*3.2)) : 0;
+      const f = (proximity * 3.7) + downBonus + yBonus;
+      maxFear = Math.max(maxFear, f);
+    }
+
+    // 近づけ続けると上がり、離すと下がる
+    fearLevel += (maxFear - fearLevel) * 0.075;
+    fearLevel = Math.max(0, Math.min(5, fearLevel));
+  }
+
+  function updatePoops(){
+    const floorY = H*0.78;
+    for (const poop of poops) {
+      if (!poop.landed) {
+        poop.vy += 0.55;
+        poop.y += poop.vy;
+        if (poop.y >= floorY - poop.r*.75) {
+          poop.y = floorY - poop.r*.75;
+          poop.vy = 0;
+          poop.landed = true;
+          for (let i=0;i<12;i++){
+            particles.push({
+              type:'stink',
+              x:poop.x+(Math.random()-.5)*poop.r*1.2,
+              y:poop.y-poop.r*.6,
+              vx:(Math.random()-.5)*1.6,
+              vy:-1-Math.random()*2,
+              life:45
+            });
+          }
+        }
+      } else if (Math.random() < .08) {
+        particles.push({
+          type:'stink',
+          x:poop.x+(Math.random()-.5)*poop.r,
+          y:poop.y-poop.r*.8,
+          vx:(Math.random()-.5)*.8,
+          vy:-.7-Math.random(),
+          life:38
+        });
+      }
+    }
+  }
+
+  function pushPeachFromPoops(p){
+    if (p.caught || p.removed) return;
+    for (const poop of poops) {
+      if (!poop.landed) continue;
+      const dx = p.x - poop.x;
+      const dy = p.y - poop.y;
+      const minDist = p.r*.95 + poop.r*.85;
+      const dist = Math.hypot(dx, dy) || .01;
+      if (dist < minDist) {
+        const push = (minDist - dist) * .75;
+        const dir = dx >= 0 ? 1 : -1;
+        p.x += dir * push;
+        p.vx = Math.abs(p.vx) * dir + dir * 1.1;
+        p.panic = 1;
+        p.sweat = 1;
+        particles.push({ type:'crash', x:p.x, y:p.y-p.r*.9, vx:(Math.random()-.5)*2, vy:-2, life:18 });
+      }
+    }
+  }
+
+  function drawPoops(){
+    for (const poop of poops) {
+      ctx.save();
+      ctx.translate(poop.x, poop.y);
+      const r = poop.r;
+      ctx.font = `${r*1.65}px system-ui`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('💩', 0, 0);
+      if (poop.landed) {
+        ctx.fillStyle='rgba(95,55,25,.16)';
+        ctx.beginPath();
+        ctx.ellipse(0, r*.55, r*1.0, r*.25, 0, 0, Math.PI*2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  function updatePeachAI(p){
+    if (p.caught || p.removed || gameOver) return;
+
+    const dx = p.x - crane.x;
+    const absDx = Math.abs(dx);
+    const dangerX = p.r * (p.personality === 'ビビリ' ? 3.4 : p.personality === 'アホ' ? 2.2 : 2.8);
+    const globalPanic = fearLevel >= 4.6;
+    const craneIsThreat = globalPanic || crane.state === 'down' || (crane.state === 'aim' && absDx < dangerX);
+
+    p.panic *= 0.92;
+    p.sweat *= 0.92;
+    p.dodgeCooldown = Math.max(0, p.dodgeCooldown - 1);
+
+    if (craneIsThreat) {
+      const closeness = Math.max(0, 1 - absDx / dangerX);
+      p.panic = Math.max(p.panic, globalPanic ? Math.max(closeness, .95) : closeness);
+      p.sweat = Math.max(p.sweat, closeness);
+
+      const courage = p.personality === 'アホ' ? 0.55 : p.personality === 'ビビリ' ? 1.25 : 0.9;
+      const fearBoost = globalPanic ? 1.65 : 1.0;
+
+      if (crane.state === 'down') {
+        const escapeDir = dx >= 0 ? 1 : -1;
+        const imperfect = Math.sin(time * 9 + p.index) * 0.9;
+        const escape = escapeDir * (1.05 + closeness * 3.4 * courage * fearBoost) + imperfect;
+        p.x += escape;
+
+        if (p.dodgeCooldown <= 0 && Math.random() < 0.010 + closeness * 0.010 * courage) {
+          p.vx = -escapeDir * p.baseSpeed * (1.0 + Math.random() * 1.0);
+          p.dodgeCooldown = 28;
+        }
+      } else {
+        const escapeDir = dx >= 0 ? 1 : -1;
+        p.x += escapeDir * closeness * 1.0 * courage * fearBoost;
+      }
+
+      if (closeness > 0.45) spawnSweat(p);
+    }
+
+    const speedBoost = 1 + p.panic * (fearLevel >= 4.6 ? 1.25 : 0.70);
+    p.x += p.vx * speedBoost;
+    p.phase += .06 + p.panic*.08;
+    p.x += Math.sin(time*2.7 + p.index)*0.8 + Math.sin(time*12.5+p.index)*p.panic*1.1;
+
+    const margin = Math.max(70, p.r * 1.35);
+    if(p.x < margin) {
+      p.x = margin;
+      p.vx = Math.abs(p.vx);
+    }
+    if(p.x > W - margin) {
+      p.x = W - margin;
+      p.vx = -Math.abs(p.vx);
+    }
+
+    pushPeachFromPoops(p);
+
+    if (Math.random() < 0.003 + p.panic*0.005) p.vx *= -1;
+  }
+
+  function pushPeachesApart(){
+    const list = activePeaches();
+    for (let i=0;i<list.length;i++){
+      for (let j=i+1;j<list.length;j++){
+        const a=list[i], b=list[j];
+        const dx=b.x-a.x;
+        const minDist=(a.r+b.r)*0.92;
+        const dist=Math.abs(dx) || 0.01;
+        if(dist < minDist){
+          const panicCrash = fearLevel >= 4.6 ? 1.75 : 1.0;
+          const overlap=(minDist-dist)/2 * panicCrash;
+          const dir=dx>=0 ? 1 : -1;
+          a.x -= dir*overlap;
+          b.x += dir*overlap;
+
+          // ぶつかると速度も少し反転、団子で邪魔になる
+          const av=a.vx;
+          a.vx = -b.vx*0.55;
+          b.vx = -av*0.55;
+          a.panic=Math.max(a.panic, fearLevel >= 4.6 ? .95 : .25);
+          b.panic=Math.max(b.panic, fearLevel >= 4.6 ? .95 : .25);
+          if (fearLevel >= 4.6 && Math.random() < .18) {
+            particles.push({ type:'crash', x:(a.x+b.x)/2, y:(a.y+b.y)/2-a.r*.7, vx:(Math.random()-.5)*2, vy:-2, life:22 });
+          }
+        }
+      }
+    }
+  }
+
+  function finishGame(){
+    if (gameOver) return;
+    gameOver = true;
+    crane.state = 'done';
+
+    if (caughtCount > 0) {
+      msg.textContent = `🎉 ふるさと納税成功！\n獲得桃 ${caughtCount}匹`;
+      msg.style.color = '#ff2e83';
+      confetti();
+      updateUI(`成功！ ${caughtCount}匹獲得`);
+    } else {
+      msg.textContent = '😨 あけみ破産！';
+      msg.style.color = '#7b1b35';
+      updateUI('破産…');
+    }
+    msg.classList.add('show');
+  }
+
+  function showTempMessage(text, color, ms=900){
+    msg.textContent = text;
+    msg.style.color = color;
+    msg.classList.add('show');
+    setTimeout(() => {
+      if (!gameOver && crane.state === 'aim') msg.classList.remove('show');
+    }, ms);
+  }
+
+  function update(){
+    time += 1/60;
+
+    updateFear();
+    updatePoops();
+
+    if (crane.state==='aim') {
+      if(keys.left) crane.x -= 6;
+      if(keys.right) crane.x += 6;
+      crane.x = Math.max(90, Math.min(W-90, crane.x));
+      activePeaches().forEach(updatePeachAI);
+      pushPeachesApart();
+
+    } else if (crane.state==='down') {
+      crane.y += 8;
+      activePeaches().forEach(updatePeachAI);
+      pushPeachesApart();
+
+      if(crane.y >= crane.targetY){
+        let best=null, bestDx=Infinity;
+        for (const p of activePeaches()) {
+          const dx = Math.abs(crane.x - p.x);
+          if (dx < bestDx) { bestDx=dx; best=p; }
+        }
+
+        const success = best && bestDx < best.r*.82;
+        crane.hold = success;
+        crane.heldPeach = success ? best : null;
+
+        if (success) {
+          best.caught = true;
+          best.crying = true;
+          caughtCount++;
+          updateUI('つかんだ！ 桃が泣いてる…');
+        } else {
+          updateUI('逃げられた…');
+          showTempMessage('💸 あけみ散財！', '#ff2e4f', 900);
+        }
+
+        crane.state='up';
+        crane.claw=0;
+      }
+
+    } else if (crane.state==='up') {
+      crane.y -= 7;
+
+      if(crane.hold && crane.heldPeach){
+        const p = crane.heldPeach;
+        p.x = crane.x;
+        p.y = crane.y + 92;
+        spawnTears(p);
+      }
+
+      if(crane.y <= Math.max(88,H*.16)){
+        crane.y = Math.max(88,H*.16);
+
+        if(crane.hold && crane.heldPeach){
+          // 取れた桃は消えるが、ゲームは続く
+          crane.heldPeach.removed = true;
+          crane.heldPeach = null;
+          crane.hold = false;
+          crane.claw = 1;
+          msg.classList.remove('show');
+
+          if (tries <= 0 || activePeaches().length === 0) {
+            finishGame();
+          } else {
+            crane.state='aim';
+            updateUI(`獲得！ 残り${tries}回`);
+          }
+        } else {
+          crane.state='aim';
+          crane.claw=1;
+          crane.heldPeach=null;
+
+          if(tries<=0) finishGame();
+          else updateUI('もう一回！');
+        }
+      }
+    }
+  }
+
+  function draw(){
+    updateUI(stateEl.textContent);
+    ctx.clearRect(0,0,W,H);
+    drawMachine();
+    drawPoops();
+    peaches.forEach(p => {
+      if(!p.removed && (!p.caught || crane.heldPeach === p)) drawPeach(p);
+    });
+    drawCrane();
+    drawParticles();
+  }
+
+  function loop(){
+    update();
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  resize();
+  restart();
+  loop();
+})();
+</script>
+</body>
+</html>
